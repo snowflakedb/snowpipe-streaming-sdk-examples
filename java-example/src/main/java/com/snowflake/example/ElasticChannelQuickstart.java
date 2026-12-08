@@ -2,26 +2,27 @@ package com.snowflake.example;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.snowflake.ingest.streaming.SFException;
 import com.snowflake.ingest.streaming.SnowflakeStreamingIngestClient;
 import com.snowflake.ingest.streaming.SnowflakeStreamingIngestClientFactory;
 import com.snowflake.ingest.streaming.SnowflakeStreamingIngestElasticChannel;
 import java.nio.file.Paths;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 
-/** Send ten rows through an Elastic channel and await durable acknowledgements. */
+/** Send ten rows through an Elastic channel and confirm them with callbacks. */
 public class ElasticChannelQuickstart {
     // Replace these with your existing table. Authentication lives in profile.json.
     private static final String DATABASE = "MY_DATABASE";
     private static final String SCHEMA = "MY_SCHEMA";
     private static final String TABLE = "MY_TABLE";
+    private static final int ROW_COUNT = 10;
 
-    /** Load profile.json, pipeline sample rows, confirm, and close the client. */
+    /** Load profile.json, append sample rows, confirm them through handlers, and close. */
     public static void main(String[] args) throws Exception {
         // Load SDK connection properties without embedding credentials in this example.
         Properties properties = new Properties();
@@ -32,25 +33,46 @@ public class ElasticChannelQuickstart {
         SnowflakeStreamingIngestClient client = SnowflakeStreamingIngestClientFactory.tableBuilder(
                 "quickstart-" + UUID.randomUUID(), DATABASE, SCHEMA, TABLE)
                 .setProperties(properties).build();
-        boolean complete = false;
+        Map<Integer, Map<String, Object>> pending = new ConcurrentHashMap<>();
+        Map<Integer, SFException> failed = new ConcurrentHashMap<>();
+        CountDownLatch remaining = new CountDownLatch(ROW_COUNT);
         try {
             // Snowflake manages the Elastic channel; no application channel name is needed.
             SnowflakeStreamingIngestElasticChannel channel = client.getElasticChannel();
-            List<CompletableFuture<Void>> pending = new ArrayList<>();
-            for (int eventId = 1; eventId <= 10; eventId++) {
+            // Register handlers before appending so every append is reported to one of them.
+            channel.setSuccessHandler(detail -> {
+                for (Object token : detail.getAppendTokens()) {
+                    // Durably acknowledged (not yet queryable). Release any local state for this row.
+                    pending.remove((Integer) token);
+                    remaining.countDown();
+                }
+            });
+            channel.setErrorHandler(detail -> {
+                for (Object token : detail.getAppendTokens()) {
+                    // Keep the row in pending and record the error for recovery. Don't retry here.
+                    failed.put((Integer) token, detail.getError());
+                    remaining.countDown();
+                }
+            });
+            for (int eventId = 1; eventId <= ROW_COUNT; eventId++) {
                 // Replace sample values with source data; keys match target columns.
                 Map<String, Object> row = Map.of("C1", eventId, "C2", String.valueOf(eventId));
-                // null disables callback token reporting, not the returned acknowledgement.
-                pending.add(channel.appendRowWithWait(row, null));
+                pending.put(eventId, row); // Track the row before a callback can arrive.
+                // The append token is returned in the handler and stays in memory until then,
+                // so keep it small (or pass the row itself if you want it back on failure).
+                channel.appendRow(row, eventId);
             }
-            // Submit before waiting so the SDK can batch and retry transport operations.
-            // A slow acknowledgement is not a failed append; do not blindly resubmit.
-            for (CompletableFuture<Void> acknowledgement : pending) acknowledgement.get();
-            complete = true;
-            System.out.println("Durably acknowledged 10 rows. Check table contents separately.");
+            // Wait until a handler has reported every row. A slow ack is not a failed append.
+            remaining.await();
+            if (!failed.isEmpty()) {
+                failed.forEach((eventId, error) ->
+                        System.err.println("Append " + eventId + " failed: " + error));
+                throw new RuntimeException(failed.size() + " appends reported failure.");
+            }
+            System.out.println("Durably acknowledged " + ROW_COUNT + " rows. Check table contents separately.");
         } finally {
             // Always release resources; retain unconfirmed source data if an append failed.
-            client.close(complete, Duration.ofSeconds(30)).get();
+            client.close(false, Duration.ZERO).get();
         }
     }
 }
