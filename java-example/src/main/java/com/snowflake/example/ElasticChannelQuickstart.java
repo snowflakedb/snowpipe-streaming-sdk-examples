@@ -34,7 +34,7 @@ public class ElasticChannelQuickstart {
                 "quickstart-" + UUID.randomUUID(), DATABASE, SCHEMA, TABLE)
                 .setProperties(properties).build();
         Map<Integer, Map<String, Object>> pending = new ConcurrentHashMap<>();
-        Map<Integer, SFException> failed = new ConcurrentHashMap<>();
+        Map<Integer, Map.Entry<Map<String, Object>, SFException>> failed = new ConcurrentHashMap<>();
         CountDownLatch remaining = new CountDownLatch(ROW_COUNT);
         try {
             // Snowflake manages the Elastic channel; no application channel name is needed.
@@ -49,8 +49,10 @@ public class ElasticChannelQuickstart {
             });
             channel.setErrorHandler(detail -> {
                 for (Object token : detail.getAppendTokens()) {
-                    // Keep the row in pending and record the error for recovery. Don't retry here.
-                    failed.put((Integer) token, detail.getError());
+                    Integer eventId = (Integer) token;
+                    // Move the failed row out of pending with its error for recovery. Don't retry here.
+                    Map<String, Object> row = pending.remove(eventId);
+                    failed.put(eventId, Map.entry(row != null ? row : Map.of(), detail.getError()));
                     remaining.countDown();
                 }
             });
@@ -65,8 +67,8 @@ public class ElasticChannelQuickstart {
             // Wait until a handler has reported every row. A slow ack is not a failed append.
             remaining.await();
             if (!failed.isEmpty()) {
-                failed.forEach((eventId, error) ->
-                        System.err.println("Append " + eventId + " failed: " + error));
+                failed.forEach((eventId, entry) ->
+                        System.err.println("Append " + eventId + " failed: " + entry.getValue()));
                 throw new RuntimeException(failed.size() + " appends reported failure.");
             }
             System.out.println("Durably acknowledged " + ROW_COUNT + " rows. Check table contents separately.");
