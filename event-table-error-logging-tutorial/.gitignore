@@ -1,0 +1,5 @@
+__pycache__/
+.venv/
+dashboard-ui/node_modules/
+dashboard-ui/dist/
+*.tsbuildinfo
