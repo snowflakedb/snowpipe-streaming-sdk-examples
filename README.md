@@ -8,7 +8,7 @@ The Snowpipe Streaming SDK enables applications to stream data directly into Sno
 
 Each language provides two self-contained quickstarts using `profile.json`:
 
-- **Elastic channel:** ten pipelined appends, durable acknowledgements, and cleanup.
+- **Elastic channel:** ten appends tracked with success/error callbacks, durable acknowledgements, and cleanup.
 - **Named channel:** ten appends with offsets, a final commit wait, and channel status.
 
 The SDK handles transport batching and retries. These examples demonstrate first ingestion,

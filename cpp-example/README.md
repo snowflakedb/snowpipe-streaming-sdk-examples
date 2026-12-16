@@ -91,18 +91,20 @@ Each row is passed as a JSON-shaped string whose keys match the target columns.
 Both examples send `c1`, `c2`, and a `ts` timestamp field that demonstrates an
 additional column mapping.
 
-- **Elastic:** generates rows, submits them before waiting, observes durable
-  acknowledgements, and closes the client. The SDK batches and retries transport
-  operations. No application channel name or source offset is required.
+- **Elastic:** registers success and error handlers, appends rows with event IDs
+  as append tokens, waits until every row is reported to a handler, and closes
+  the client. The SDK batches and retries transport operations. No application
+  channel name or source offset is required.
 - **Named:** opens a fresh demonstration channel, appends rows with offsets,
   waits for the final committed offset, reports channel status, and closes.
 
 ## Errors and Delivery
 
-Failures surface to the caller and resources are closed. The Elastic example does
-not impose a short timeout on individual acknowledgements. Its 30-second close
-budget is a cleanup limit. The named example has a 30-second commit wait; expiration
-does not cancel ingestion or prove failure. Do not blindly replay after a timeout.
+Failures surface to the caller and resources are closed. The Elastic example waits
+for every append to report to its success or error handler without imposing a
+local timeout on acknowledgements. The named example has a 30-second commit wait;
+expiration does not cancel ingestion or prove failure. Do not blindly replay after
+a timeout.
 
 Elastic acknowledgements confirm durable buffering, not immediate table visibility
 or successful materialization of every row. Check table contents and error logging.

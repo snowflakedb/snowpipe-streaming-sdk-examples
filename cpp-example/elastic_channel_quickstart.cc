@@ -1,18 +1,21 @@
-// Send ten rows through an Elastic channel and wait for durable acknowledgements.
+// Send ten rows through an Elastic channel and confirm them with callbacks.
 
 #include <snowflake/ingest/streaming/client.h>
 #include <snowflake/ingest/streaming/elastic_channel.h>
 
+#include <any>
 #include <chrono>
+#include <condition_variable>
 #include <ctime>
-#include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace sn = snowflake::ingest::streaming;
 
@@ -22,6 +25,7 @@ namespace {
 constexpr const char* kDatabase = "MY_DATABASE";
 constexpr const char* kSchema = "MY_SCHEMA";
 constexpr const char* kTable = "MY_TABLE";
+constexpr int kRowCount = 10;
 
 std::string RandomSuffix() {
   std::random_device rd;
@@ -66,28 +70,79 @@ int main() {
   if (!Ok(channel_result, "GetElasticChannel")) return 1;
   std::shared_ptr<sn::StreamingIngestElasticChannel> channel = *channel_result;
 
-  std::vector<std::future<sn::Result<void>>> pending;
-  for (int event_id = 1; event_id <= 10; ++event_id) {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::map<int, std::string> pending;
+  std::map<int, std::pair<std::string, std::string>> failed;
+  bool submitted = false;
+
+  // Register handlers before appending so every append is reported to one of them.
+  // Handlers must not capture the channel's shared_ptr.
+  if (!Ok(channel->SetSuccessHandler([&mu, &cv, &pending, &submitted](
+              const sn::SuccessDetail& detail) {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const sn::AppendToken& token : detail.append_tokens()) {
+              // Durably acknowledged (not yet queryable). Release any local state for this row.
+              pending.erase(std::any_cast<int>(token));
+            }
+            if (submitted && pending.empty()) cv.notify_one();
+          }),
+          "SetSuccessHandler")) {
+    return 1;
+  }
+  if (!Ok(channel->SetErrorHandler([&mu, &cv, &pending, &failed, &submitted](
+              const sn::ErrorDetail& detail) {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const sn::AppendToken& token : detail.append_tokens()) {
+              int event_id = std::any_cast<int>(token);
+              // Keep the row and its error for recovery. Don't retry from the handler.
+              auto it = pending.find(event_id);
+              std::string row = it != pending.end() ? std::move(it->second) : "";
+              if (it != pending.end()) pending.erase(it);
+              failed.emplace(event_id, std::make_pair(std::move(row), detail.error().message()));
+            }
+            if (submitted && pending.empty()) cv.notify_one();
+          }),
+          "SetErrorHandler")) {
+    return 1;
+  }
+
+  for (int event_id = 1; event_id <= kRowCount; ++event_id) {
     // Replace sample values with source data; keys match the target columns.
     const std::string id = std::to_string(event_id);
     const std::string row = R"({"c1": )" + id + R"(, "c2": ")" + id +
                             R"(", "ts": ")" + Now() + R"("})";
-    // Submit before waiting so the SDK can batch. std::nullopt disables callback token reporting.
-    sn::Result<std::future<sn::Result<void>>> ack_future =
-        channel->AppendRowWithWait(row, std::nullopt);
-    if (!Ok(ack_future, "AppendRowWithWait")) return 1;
-    pending.push_back(std::move(*ack_future));
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      pending.emplace(event_id, row);  // Track the row before a callback can arrive.
+    }
+    // The append token is returned in the handler and stays in memory until then,
+    // so keep it small (or pass the row itself if you want it back on failure).
+    if (!Ok(channel->AppendRow(row, event_id), "AppendRow")) {
+      client.Close(/*wait_for_flush=*/false, std::chrono::seconds(0));
+      return 1;
+    }
   }
 
-  // A slow acknowledgement is not a failed append; do not resubmit on a local timeout.
-  bool complete = true;
-  for (std::future<sn::Result<void>>& ack_future : pending) {
-    complete = Ok(ack_future.get(), "Append") && complete;
+  // Wait until a handler has reported every row. A slow ack is not a failed append.
+  {
+    std::unique_lock<std::mutex> lock(mu);
+    submitted = true;
+    cv.wait(lock, [&] { return pending.empty(); });
   }
-  if (complete) std::cout << "Durably acknowledged 10 rows. Check table contents separately.\n";
+
+  bool complete = failed.empty();
+  for (const auto& [event_id, entry] : failed) {
+    std::cerr << "Append " << event_id << " failed: " << entry.second << "\n";
+  }
+  if (complete) {
+    std::cout << "Durably acknowledged " << kRowCount
+              << " rows. Check table contents separately.\n";
+  }
 
   // Always release resources. On failure, retain unconfirmed source data for recovery.
-  // On the early returns above, the client destructor closes it.
-  complete = Ok(client.Close(/*wait_for_flush=*/complete, std::chrono::seconds(30)), "Close client") && complete;
+  // Close before the local callback state goes out of scope.
+  complete = Ok(client.Close(/*wait_for_flush=*/false, std::chrono::seconds(0)), "Close client") &&
+             complete;
   return complete ? 0 : 1;
 }
