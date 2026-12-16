@@ -1,0 +1,7 @@
+snowpipe-streaming>=1.4.0
+skyfield
+# dashboard (React UI in dashboard-ui/ talks to this API)
+fastapi
+uvicorn
+snowflake-connector-python
+cryptography
